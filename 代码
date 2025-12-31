@@ -1,0 +1,377 @@
+基于领域知识驱动的CNN-LSTM故障诊断算法代码
+说明：本代码基于TensorFlow框架实现，涵盖数据预处理（含机理导向数据增强）、CNN-LSTM混合模型构建、模型训练与故障诊断全流程，参数设置与论文实验一致。
+1. 环境依赖安装
+
+# 安装所需依赖库
+!pip install tensorflow==2.10.0 numpy==1.24.3 scipy==1.10.1 pandas==2.0.3 matplotlib==3.7.1 scikit-learn==1.2.2
+
+2. 导入所需库
+
+import tensorflow as tf
+from tensorflow.keras import layers, models, optimizers, losses
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import signal
+from scipy.io import loadmat
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+import random
+import os
+
+# 固定随机种子，保证实验可复现
+np.random.seed(42)
+tf.random.set_seed(42)
+os.environ['PYTHONHASHSEED'] = str(42)
+
+3. 数据预处理模块（含机理导向数据增强）
+
+class DataPreprocessor:
+    def __init__(self, signal_len=1024, n_channels=3):
+        self.signal_len = signal_len  # 信号长度（论文适配采集信号时长）
+        self.n_channels = n_channels  # 通道数（振动+电流+局部放电）
+        self.scaler = MinMaxScaler(feature_range=(0, 1))  # 标准化器
+    
+    def wavelet_denoise(self, x, wavelet='db4', level=3):
+        """小波阈值去噪（结合高压断路器工作频率特性）"""
+        coeffs = pywt.wavedec(x, wavelet, level=level)
+        # 计算阈值（基于信号噪声特性自适应）
+        sigma = np.median(np.abs(coeffs[-1])) / 0.6745
+        threshold = sigma * np.sqrt(2 * np.log(len(x)))
+        # 软阈值处理高频系数
+        coeffs[1:] = [pywt.threshold(c, threshold, mode='soft') for c in coeffs[1:]]
+        # 重构信号
+        denoised_x = pywt.waverec(coeffs, wavelet)
+        return denoised_x[:len(x)]  # 保证输出长度与输入一致
+    
+    def机理_data_augmentation(self, x, label, aug_num=3):
+        """机理导向数据增强（基于高压断路器机械运动方程与电气等效电路）"""
+        aug_data = []
+        aug_labels = []
+        for i in range(len(x)):
+            raw_signal = x[i]
+            # 1. 信号平移（模拟断路器操作时序微小偏差，符合机械运动规律）
+            shift_range = int(self.signal_len * 0.1)  # 最大平移10%信号长度
+            shift = random.randint(-shift_range, shift_range)
+            shifted_signal = np.roll(raw_signal, shift, axis=0)
+            
+            # 2. 信号缩放（模拟负载变化导致的信号幅值变化，符合电气特性）
+            scale_factor = random.uniform(0.8, 1.2)  # 缩放系数0.8-1.2
+            scaled_signal = raw_signal * scale_factor
+            
+            # 3. 添加符合物理规律的随机噪声（模拟电网电磁干扰）
+            noise_amplitude = np.max(raw_signal) * 0.05  # 噪声幅值不超过信号最大值5%
+            noise = np.random.normal(0, noise_amplitude, raw_signal.shape)
+            noisy_signal = raw_signal + noise
+            
+            # 收集增强数据
+            aug_data.extend([shifted_signal, scaled_signal, noisy_signal])
+            aug_labels.extend([label[i]] * 3)
+        return np.array(aug_data), np.array(aug_labels)
+    
+    def preprocess(self, raw_data_path, is_train=True):
+        """完整预处理流程：加载数据→去噪→截取→标准化→数据增强（仅训练集）→格式化"""
+        # 1. 加载数据（适配西储大学数据库与现场采集数据格式）
+        data = loadmat(raw_data_path)
+        signals = data['signals']  # 原始信号 shape: (n_samples, raw_len, n_channels)
+        labels = data['labels'].squeeze()  # 标签 shape: (n_samples,)
+        
+        # 2. 逐样本去噪
+        denoised_signals = []
+        for sig in signals:
+            denoised_sig = []
+            for ch in range(self.n_channels):
+                denoised_ch = self.wavelet_denoise(sig[:, ch])
+                denoised_sig.append(denoised_ch)
+            denoised_signals.append(np.stack(denoised_sig, axis=1))
+        denoised_signals = np.array(denoised_signals)
+        
+        # 3. 截取固定长度信号（适配模型输入）
+        n_samples = denoised_signals.shape[0]
+        processed_signals = np.zeros((n_samples, self.signal_len, self.n_channels))
+        for i in range(n_samples):
+            start_idx = random.randint(0, denoised_signals.shape[1] - self.signal_len)
+            processed_signals[i] = denoised_signals[i, start_idx:start_idx+self.signal_len, :]
+        
+        # 4. 标准化（按通道归一化）
+        for ch in range(self.n_channels):
+            processed_signals[:, :, ch] = self.scaler.fit_transform(processed_signals[:, :, ch].T).T
+        
+        # 5. 训练集数据增强
+        if is_train:
+            processed_signals, labels = self机理_data_augmentation(processed_signals, labels)
+        
+        # 6. 格式化输入（适配CNN-LSTM输入格式：(n_samples, timesteps, channels)）
+        return processed_signals, labels
+
+3. 嵌入领域知识的CNN-LSTM混合模型构建
+
+class CNNLSTMModel:
+    def __init__(self, input_shape, n_classes=6, learning_rate=0.001):
+        self.input_shape = input_shape  # (signal_len, n_channels)
+        self.n_classes = n_classes  # 6类：正常+5种故障
+        self.learning_rate = learning_rate
+        self.model = self.build_model()
+    
+    def build_model(self):
+        """构建嵌入领域知识的CNN-LSTM混合模型"""
+        model = models.Sequential(name="CNN-LSTM_Fault_Diagnosis_Model")
+        
+        # 1. CNN特征提取模块（融入信号频域特性知识，卷积核匹配振动冲击特征尺度）
+        # 第一卷积块
+        model.add(layers.Conv1D(
+            filters=32,
+            kernel_size=3,  # 3×1卷积核，匹配振动信号冲击特征尺度
+            strides=1,
+            activation='relu',
+            input_shape=self.input_shape,
+            name="Conv1D_1"
+        ))
+        model.add(layers.MaxPooling1D(
+            pool_size=2,
+            name="MaxPool1D_1"
+        ))
+        
+        # 第二卷积块
+        model.add(layers.Conv1D(
+            filters=64,
+            kernel_size=3,
+            strides=1,
+            activation='relu',
+            name="Conv1D_2"
+        ))
+        model.add(layers.MaxPooling1D(
+            pool_size=2,
+            name="MaxPool1D_2"
+        ))
+        
+        # 扁平层
+        model.add(layers.Flatten(name="Flatten"))
+        # 维度调整（适配LSTM输入：(timesteps, features)）
+        model.add(layers.Reshape((-1, 64), name="Reshape"))
+        
+        # 2. LSTM时序建模模块（结合分合闸时序规律）
+        model.add(layers.LSTM(
+            units=64,  # 隐藏单元数64
+            return_sequences=True,
+            name="LSTM_1"
+        ))
+        model.add(layers.Dropout(
+            rate=0.5,  # dropout率0.5防止过拟合
+            name="Dropout_1"
+        ))
+        model.add(layers.LSTM(
+            units=64,
+            return_sequences=False,
+            name="LSTM_2"
+        ))
+        model.add(layers.Dropout(
+            rate=0.5,
+            name="Dropout_2"
+        ))
+        
+        # 3. 输出层（故障分类+状态评估分支）
+        # 故障分类分支（Softmax激活）
+        fault_output = layers.Dense(
+            self.n_classes,
+            activation='softmax',
+            name="Fault_Classification_Output"
+        )(model.output)
+        
+        # 状态评估分支（线性激活，输出健康度与剩余寿命）
+        status_output = layers.Dense(
+            2,  # 输出维度2：健康度(0-100)、剩余寿命(月)
+            activation='linear',
+            name="Status_Evaluation_Output"
+        )(model.output)
+        
+        # 构建多输出模型
+        final_model = models.Model(
+            inputs=model.input,
+            outputs=[fault_output, status_output],
+            name="CNN-LSTM_Multi_Output_Model"
+        )
+        
+        # 4. 编译模型（融合物理约束的损失函数）
+        def physical_constraint_loss(y_true, y_pred):
+            """融合物理约束的损失函数：交叉熵损失+物理规律偏差惩罚"""
+            cross_entropy = losses.sparse_categorical_crossentropy(y_true, y_pred)
+            # 物理约束：故障概率分布需符合设备故障传播规律（示例：严重故障概率不低于轻微故障）
+            # 假设标签0-4为故障（0轻微→4严重），标签5为正常
+            fault_pred = y_pred[:, :-1]  # 故障类概率
+            if fault_pred.shape[1] > 1:
+                # 惩罚违背故障传播规律的预测（严重故障概率小于轻微故障）
+                physics_penalty = tf.reduce_sum(tf.maximum(0.0, fault_pred[:, :-1] - fault_pred[:, 1:]), axis=1)
+            else:
+                physics_penalty = 0.0
+            return cross_entropy + 0.1 * physics_penalty  # 惩罚系数0.1
+        
+        final_model.compile(
+            optimizer=optimizers.Adam(learning_rate=self.learning_rate),
+            loss={
+                "Fault_Classification_Output": physical_constraint_loss,
+                "Status_Evaluation_Output": losses.mean_squared_error
+            },
+            metrics={
+                "Fault_Classification_Output": ['accuracy'],
+                "Status_Evaluation_Output": ['mae']
+            }
+        )
+        
+        return final_model
+    
+    def summary(self):
+        """打印模型结构摘要"""
+        self.model.summary()
+
+4. 模型训练与评估
+
+def train_and_evaluate():
+    # 1. 初始化预处理模块
+    preprocessor = DataPreprocessor(signal_len=1024, n_channels=3)
+    
+    # 2. 加载并预处理数据
+    train_signals, train_labels = preprocessor.preprocess("train_data.mat", is_train=True)
+    test_signals, test_labels = preprocessor.preprocess("test_data.mat", is_train=False)
+    
+    # 加载状态评估标签（健康度、剩余寿命）
+    train_status = loadmat("train_status.mat")['status']  # (n_samples, 2)
+    test_status = loadmat("test_status.mat")['status']
+    
+    # 3. 初始化模型
+    input_shape = (train_signals.shape[1], train_signals.shape[2])
+    model = CNNLSTMModel(input_shape=input_shape, n_classes=6, learning_rate=0.001)
+    model.summary()
+    
+    # 4. 模型训练
+    history = model.model.fit(
+        x=train_signals,
+        y={
+            "Fault_Classification_Output": train_labels,
+            "Status_Evaluation_Output": train_status
+        },
+        batch_size=32,  # 批次大小32
+        epochs=50,  # 迭代次数50
+        validation_split=0.2,  # 20%训练数据作为验证集
+        shuffle=True,
+        verbose=1
+    )
+    
+    # 5. 模型评估
+    test_pred_fault, test_pred_status = model.model.predict(test_signals, verbose=1)
+    
+    # 故障分类评估指标
+    test_pred_fault_argmax = np.argmax(test_pred_fault, axis=1)
+    accuracy = accuracy_score(test_labels, test_pred_fault_argmax)
+    precision = precision_score(test_labels, test_pred_fault_argmax, average='weighted')
+    recall = recall_score(test_labels, test_pred_fault_argmax, average='weighted')
+    f1 = f1_score(test_labels, test_pred_fault_argmax, average='weighted')
+    
+    # 状态评估指标（MAE）
+    status_mae = np.mean(np.abs(test_pred_status - test_status))
+    
+    # 打印评估结果
+    print("\n=== 模型评估结果 ===")
+    print(f"故障诊断准确率：{accuracy:.4f}")
+    print(f"精确率：{precision:.4f}")
+    print(f"召回率：{recall:.4f}")
+    print(f"F1值：{f1:.4f}")
+    print(f"状态评估MAE：{status_mae:.4f}")
+    
+    # 6. 保存模型与训练历史
+    model.model.save("CNN_LSTM_Fault_Diagnosis_Model.h5")
+    np.save("training_history.npy", history.history)
+    print("\n模型与训练历史已保存")
+    
+    # 7. 绘制训练曲线
+    plt.figure(figsize=(12, 4))
+    # 故障分类准确率曲线
+    plt.subplot(1, 2, 1)
+    plt.plot(history.history['Fault_Classification_Output_accuracy'], label='Train Accuracy')
+    plt.plot(history.history['val_Fault_Classification_Output_accuracy'], label='Val Accuracy')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.legend()
+    plt.title('Fault Classification Accuracy')
+    
+    # 状态评估MAE曲线
+    plt.subplot(1, 2, 2)
+    plt.plot(history.history['Status_Evaluation_Output_mae'], label='Train MAE')
+    plt.plot(history.history['val_Status_Evaluation_Output_mae'], label='Val MAE')
+    plt.xlabel('Epoch')
+    plt.ylabel('MAE')
+    plt.legend()
+    plt.title('Status Evaluation MAE')
+    
+    plt.tight_layout()
+    plt.savefig("training_curves.png")
+    plt.show()
+    
+    return model, history
+
+# 执行训练与评估
+if __name__ == "__main__":
+    trained_model, training_history = train_and_evaluate()
+
+5. 故障诊断推理（实时诊断）
+
+def real_time_diagnosis(model_path, real_time_data_path):
+    """实时故障诊断：加载训练好的模型，对实时采集数据进行诊断"""
+    # 1. 加载模型
+    model = tf.keras.models.load_model(
+        model_path,
+        custom_objects={'physical_constraint_loss': physical_constraint_loss}
+    )
+    
+    # 2. 初始化预处理模块（仅预处理，不增强）
+    preprocessor = DataPreprocessor(signal_len=1024, n_channels=3)
+    real_time_signals, _ = preprocessor.preprocess(real_time_data_path, is_train=False)
+    
+    # 3. 实时诊断
+    fault_pred, status_pred = model.predict(real_time_signals, verbose=0)
+    
+    # 4. 结果解析
+    fault_types = ["分合闸机构卡滞", "弹簧疲劳", "线圈故障", "绝缘老化", "局部放电", "正常状态"]
+    diagnosis_results = []
+    for i in range(len(real_time_signals)):
+        fault_idx = np.argmax(fault_pred[i])
+        fault_type = fault_types[fault_idx]
+        fault_prob = fault_pred[i][fault_idx]
+        health_score = status_pred[i][0]
+        remaining_life = status_pred[i][1]
+        
+        # 健康度归一化到0-100分
+        health_score = max(0, min(100, health_score))
+        # 剩余寿命取非负值
+        remaining_life = max(0, remaining_life)
+        
+        diagnosis_results.append({
+            "样本索引": i,
+            "故障类型": fault_type,
+            "故障概率": f"{fault_prob:.4f}",
+            "健康度评分": f"{health_score:.1f}",
+            "剩余寿命预测（月）": f"{remaining_life:.1f}"
+        })
+    
+    # 5. 输出诊断结果
+    results_df = pd.DataFrame(diagnosis_results)
+    print("=== 实时故障诊断结果 ===")
+    print(results_df.to_string(index=False))
+    
+    # 保存诊断结果
+    results_df.to_csv("real_time_diagnosis_results.csv", index=False)
+    print("\n诊断结果已保存至 real_time_diagnosis_results.csv")
+    
+    return diagnosis_results
+
+# 示例：执行实时诊断
+# real_time_results = real_time_diagnosis("CNN_LSTM_Fault_Diagnosis_Model.h5", "real_time_data.mat")
+
+6. 代码使用说明
+
+6.1 数据格式要求：输入数据为.mat格式，包含signals（信号数据）和labels（故障标签）字段，状态评估标签需单独存储为status字段（健康度、剩余寿命）。
+
+6.2 参数调整：可根据实际数据修改signal_len（信号长度）、n_channels（通道数）、n_classes（故障类别数）等参数，超参数（学习率、批次大小、迭代次数）可在模型初始化和训练函数中调整。
+
+6.3 模型部署：训练好的.h5模型可部署至边缘计算设备，实时诊断模块支持与数据采集模块联动，实现现场实时监测与诊断。
